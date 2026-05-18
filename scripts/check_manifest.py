@@ -27,11 +27,34 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from update_manifest import (  # noqa: E402
     build_ownership,
-    is_claude_md,
     render_manifest,
     repo_root,
     tracked_files,
 )
+
+# Source-file extensions the manifest contract should cover. Limited
+# scope so we don't trip on stray text files.
+_SOURCE_EXTS = {".py", ".cpp", ".h", ".hpp", ".c", ".ino", ".ini"}
+
+
+def untracked_source_files(root: Path) -> list[Path]:
+    """Return source files present in the working tree but not git-tracked.
+
+    Honors ``.gitignore`` (via ``--exclude-standard``) so the venv,
+    ``__pycache__``, build artefacts, etc. are excluded.
+    """
+    out = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=root, text=True,
+    ).splitlines()
+    untracked = []
+    for rel in out:
+        if not rel:
+            continue
+        p = Path(rel)
+        if p.suffix in _SOURCE_EXTS:
+            untracked.append(root / p)
+    return untracked
 
 MANIFEST_RE = re.compile(
     r"```manifest\n(?P<body>.*?)\n```",
@@ -71,15 +94,27 @@ def main() -> int:
                 f"{claude_md.relative_to(root)}: manifest is stale"
             )
 
+    # Untracked source files: invisible to `git ls-files` and therefore
+    # invisible to the manifest, even though they may be loaded by tests
+    # or imports at runtime. Catch them here so they can't silently
+    # diverge from the rest of the codebase.
+    untracked = untracked_source_files(root)
+    for path in untracked:
+        failures.append(
+            f"{path.relative_to(root)}: untracked source file (run `git add` "
+            "then `python scripts/update_manifest.py`)"
+        )
+
     if failures:
         print("AGENT-MANIFEST drift detected:\n", file=sys.stderr)
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         print(
             "\nThe code changed but the owning CLAUDE.md was not updated.\n"
-            "1. Update the prose in the affected CLAUDE.md so it matches the new code.\n"
-            "2. Run:  python scripts/update_manifest.py\n"
-            "3. Stage the updated CLAUDE.md and retry the commit.\n",
+            "1. `git add` any new source files so the manifest can hash them.\n"
+            "2. Update the prose in the affected CLAUDE.md so it matches the new code.\n"
+            "3. Run:  python scripts/update_manifest.py\n"
+            "4. Stage the updated CLAUDE.md and retry the commit.\n",
             file=sys.stderr,
         )
         return 1

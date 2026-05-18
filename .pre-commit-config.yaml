@@ -18,3 +18,20 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
+
+      - id: ruff
+        name: ruff (lint)
+        # The repo uses uv-managed deps; running ruff via `uv run` keeps the
+        # version aligned with pyproject.toml's dev group.
+        entry: uv run ruff check
+        language: system
+        types: [python]
+        pass_filenames: false
+        args: [src, tests, serve.py, scripts]
+
+      - id: pytest
+        name: pytest
+        entry: uv run pytest -q
+        language: system
+        pass_filenames: false
+        always_run: true

@@ -2,6 +2,13 @@
 # See native/CLAUDE.md for the install convention.
 native/vendor/
 
+# Runtime SQLite parameter store (created on first launch of the UI).
+diascan.db
+*.db-journal
+
+# PlatformIO build artefacts.
+firmware/.pio/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

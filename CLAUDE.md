@@ -31,16 +31,20 @@ Decisions that overturn any of the above must be recorded in the **Decision log*
 Diascan/
 ├── CLAUDE.md                 ← you are here (root)
 ├── README.md
+├── pyproject.toml            ← uv-managed; runtime deps + console scripts
+├── uv.lock
 ├── .pre-commit-config.yaml
 ├── scripts/
 │   ├── update_manifest.py    ← regenerates embedded manifests in every CLAUDE.md
 │   └── check_manifest.py     ← pre-commit hook; fails on drift
 ├── src/diascan/
 │   ├── CLAUDE.md             ← package overview
+│   ├── db.py                 ← parameter table + Parameters facade (cross-cutting)
 │   ├── camera/               ← tethered capture (Sony SDK)
 │   ├── transport/            ← host-side serial protocol to the Arduino
 │   ├── postproc/             ← RAW ingest, processing pipeline
-│   └── pipeline/             ← orchestration: trigger transport → capture → save → sort
+│   ├── pipeline/             ← orchestration: trigger transport → capture → save → sort
+│   └── web/                  ← NiceGUI setup/control UI
 ├── firmware/                 ← PlatformIO project for the Arduino
 ├── native/                   ← C++ pybind11 wrapper around Sony Camera Remote SDK
 └── tests/                    ← mirrors src/
@@ -92,16 +96,38 @@ Append-only. Date + one-line rationale. Newest at the bottom.
 
 - **2026-05-17** — Initial scaffold. Stack chosen: uv + Python ≥ 3.12, pybind11 over Sony Camera Remote SDK, PlatformIO for Arduino firmware, single-package layout. Pre-commit drift protection via per-`CLAUDE.md` checksum manifests.
 - **2026-05-18** — Hardware pinned: **Sony α7C II (ILCE-7CM2)** for capture, **Arduino Uno** for the slide transport/sorter. SDK pinned to **Sony Camera Remote SDK v2.01.00 (Linux64)**. SDK is installed to `~/.local/share/sony-cr-sdk/v2.01.00/` and exposed to the build via a gitignored symlink at `native/vendor/sdk` — see `native/CLAUDE.md` for the install convention.
+- **2026-05-18** — **Stepper driver: TMC2208** (user-supplied). MS1/MS2 driven from Arduino pins so microstepping is software-selectable. UART mode is *not* used in this iteration. Pin-mode covers 1/2…1/16 which is enough for alignment.
+- **2026-05-18** — **Firmware uses AccelStepper** (waspinator) for the rotation, with sequence-numbered `STEP` so the host can adjust acceleration *mid-move* via `RT_SPD` / `RT_ACC`. See `firmware/CLAUDE.md` and `src/diascan/transport/CLAUDE.md` for the setup sub-protocol.
+- **2026-05-18** — **Web UI: NiceGUI** (FastAPI under the hood). Two tabs — Liveview, Arduino — are the starting set. **All user-tunable settings live in a single SQLite `parameter` table**; the renderer iterates rows and emits widgets dynamically, so adding a row creates a widget without code changes. Liveview is a placeholder MJPEG test pattern until the Sony SDK binding lands.
+- **2026-05-18** — **No homing hardware yet.** Slot 0 is found visually via the camera liveview; the operator presses "Mark current as slot 0" to set the software zero. A hall-sensor pin (D2, INT0) is reserved on the Arduino for later.
+- **2026-05-18** — **TMC2208 UART mode supported as an opt-in alternative** to MS1/MS2 pin-mode. The standard pin-mode setup is unchanged and remains the default — UART activates only when the user toggles `driver.uart_mode`. Wiring: Arduino D4 → 1 kΩ → TMC2208 PDN_UART (single-wire half-duplex via `teemuatlut/TMCStepper`). Buys 1/32…1/256 microstepping, programmable RMS current (Vref pot becomes moot), runtime StealthChop ↔ SpreadCycle switching, idle-current reduction, and `DRV_STATUS` read-back. Full setup steps in `firmware/CLAUDE.md` and the web UI's *TMC2208 UART mode — optional setup* card.
+- **2026-05-18** — **One global `parameter` table, no scoping**. Every user-tunable knob is a row in a single SQLite table (`src/diascan/db.py`); the UI iterates rows for the current tab and renders widgets dynamically. Chosen over per-module config files because *the schema of the form is data*: adding a row creates a widget on the next page load with zero code changes. Tradeoff: cross-module concerns share a namespace; mitigate with dotted keys (`motion.max_speed`, `driver.uart_mode`).
+- **2026-05-18** — **`db.py` at the package root**, not under `web/` or `transport/`. Parameters are cross-cutting (web reads + writes them, transport pushes them to firmware on change, pipeline will consume them); placing the module at `src/diascan/db.py` avoids `web → transport → db` import cycles.
+- **2026-05-18** — **NiceGUI `emitEvent` is the JS → Python bridge** for the jog wheel. `ui.html` strips `<script>` tags, so the wheel JS is injected via `ui.add_body_html`. Drag math (angle unwrap, throttling) lives client-side; only the resulting target angle crosses the WebSocket. ~25 Hz client throttle plus a coalescing host queue (only the latest target is ever in flight).
+- **2026-05-18** — **Top-level `serve.py` launcher** is the canonical dev entry. NiceGUI's hot reload (uvicorn + watchfiles) captures `sys.argv` and re-execs it in a worker; `python -m diascan.web` would re-exec the absolute path to `__main__.py` and lose package context, breaking relative imports. `serve.py` uses absolute imports of the installed package, so the worker re-runs it cleanly. The console-script entry `diascan-setup` remains for one-shot launches without reload.
+- **2026-05-18** — **Firmware reader contract: every command reply begins with `OK` or `ERR`.** The host's `SerialTransport` reader drops any line that doesn't, so unsolicited firmware output (boot banner now reads `# READY`, future debug lines should also start with `#`) can't poison the next short-command response. Discovered in code review.
 
 ## Open questions (resolve before relevant work starts)
 
-- Transport mechanism specifics: stepper specs and driver (A4988 vs. TMC2209), sorter geometry.
+- Sorter geometry and mechanism — affects firmware and pipeline.
 - Sort criteria — software-classified (image content?) or position-based (every Nth slide to bin X)?
 - Whether RAW post-processing happens live during scanning or as a batch step afterwards.
+- Hall sensor wiring (when added): magnet placement on the disk, polarity, debounce.
+- Should `Parameters.set()` push subscriber notifications asynchronously? Today they fire on the calling thread; a slow subscriber would block the web request handler. Mitigate later if it bites.
 
 ```manifest
 # Auto-generated by scripts/update_manifest.py. Do not edit by hand.
 files:
-  .gitignore: f5b67b81abb783d95ea52f171d7d801d19f51df4ef92945b711b14269353b549
-  README.md: f9ce1206ec4a9ef696e26266148ad3592660011407b8750f1e78c6114f2d88f4
+  .gitignore: 2f1f9429d94e89faa7167d87f211e0c9c83e9513affe9441099fed8b9bb1c5b1
+  .pre-commit-config.yaml: 9e71a858e595cdda3aa4b1ae72ebb2b6a7c2524a2626dd1595b4579ca18c99fc
+  README.md: 4140ac2e74a1ca0fa4f2a2a66c44dd2514792e0dea7a3b0de21ed71324bb708c
+  pyproject.toml: da170799306b0ce6ecca32c888dca9dbf38c58c9cda5ebbdb8072713af922824
+  scripts/check_manifest.py: b12d89a92f4b870092e90eef716a369c19441fd3cb6145434a378b9bc042882e
+  scripts/update_manifest.py: 00bd8f0d4e39548ae0713640ee2135969433491ff75758cb0ca0f05c5537e0fe
+  serve.py: 7925908ad503ba615def66b87d29b73f95454d8bbac20e858a27d266040f56c6
+  tests/test_db.py: 56b241ddec58f3fa3685de5bb1fd8200f1bf83dcfbc7a636e739e378c2dd8406
+  tests/test_renderer.py: 53556ce43253126f073fe97d1d50a349e2bc89bbf743d740b77ce3eea90129d2
+  tests/test_serial_transport.py: a100c1aa487aac0133d428dd74d5669fe03ddd2951733a9be0340e1b6039e03d
+  tests/test_stub_transport.py: 12f8ff13e847b0966b1c1310c39d33bab28a9efecc55bca291adb2115c7f5f44
+  uv.lock: 4c5c9d7a923b27242db3b67069d316ebfc8fec278a20329a425064ab54b18e70
 ```

@@ -28,20 +28,80 @@ Constraints the rest of the firmware design must respect:
 - **No floating-point hardware.** Keep motion math in integers (steps, not millimetres) wherever possible.
 - **PlatformIO `board = uno`** in `platformio.ini` when the project is created.
 
+## Current scope (setup phase)
+
+Single TMC2208-driven NEMA 17 rotating a 4-slot disk. Slides gravity-feed in and gravity-eject; the slot in front of the camera is found visually (no homing sensor yet). The firmware exposes the setup sub-protocol documented in [`src/diascan/transport/CLAUDE.md`](../src/diascan/transport/CLAUDE.md).
+
+## Pin map (Arduino Uno + TMC2208)
+
+| Function | Pin | Notes |
+|---|---|---|
+| `STEP` | **D9** | AccelStepper toggles this. |
+| `DIR`  | **D8** | |
+| `EN`   | **D7** | TMC2208 EN is **active LOW** — drive LOW to enable. |
+| `MS1`  | **D5** | Microstep select (pin mode). |
+| `MS2`  | **D6** | Microstep select (pin mode). |
+| `PDN_UART` | **D4** | TMC2208 UART line, single-wire half-duplex. **Optional.** |
+| Status LED | **D13** | Mirrors driver-enable state. |
+| Hall sensor (reserved) | **D2** | `INPUT_PULLUP`; ignored today. INT0-capable, kept for future homing. |
+| `RX` / `TX` | D0 / D1 | USB serial — do not wire externally. |
+
+**TMC2208 microstep table** (pin mode, `MS1` / `MS2`): `L L → 1/8`, `H L → 1/2`, `L H → 1/4`, `H H → 1/16`. 1/32, 1/64, 1/128, 1/256 require UART mode (see below).
+
+D3, D10–D12 are deliberately left free for sorter actuators, end-stops, or future axes.
+
+## TMC2208 UART mode (optional)
+
+UART mode is an opt-in alternative to MS1/MS2. It is **off by default** — the firmware boots in pin mode and existing wiring keeps working. Enable it from the web UI (`driver.uart_mode = true` → firmware command `UART 1`).
+
+What UART buys you:
+
+- Software microstepping up to **1/256** (vs. 1/16 cap in pin mode).
+- Programmable **RMS current** via the IRUN register — the Vref pot is no longer the source of truth.
+- **StealthChop2 ↔ SpreadCycle** at runtime.
+- **Idle-current reduction** (IHOLD register), drops holding torque at standstill to reduce heat.
+- Read-back of **DRV_STATUS** for over-temp / open-load detection.
+
+### Hardware setup
+
+1. Locate the **PDN/UART** pad on the SilentStepStick TMC2208 (EN side of the board).
+2. **SilentStepStick v1.x only**: cut the small `PDN` bridge on the back of the driver. v3.x boards already include a series resistor — check the silkscreen, no cut needed.
+3. Wire **Arduino D4 → 1 kΩ resistor → TMC2208 PDN_UART**. The resistor is mandatory because TX and RX share the same wire.
+4. Leave MS1/MS2 connected to D5/D6 as before — they also set the chip's UART address at boot (both LOW → address `0b00`, which the firmware uses).
+
+### Firmware path
+
+`TMCStepper` (teemuatlut, v0.7.x) is the host library. The driver is constructed in single-wire mode:
+
+```cpp
+TMC2208Stepper driver(PIN_TMC_UART, PIN_TMC_UART, R_SENSE);  // R_SENSE = 0.11
+```
+
+On `UART 1` the firmware calls `driver.begin()`, sets sane defaults (500 mA RMS, 1/16, StealthChop, 50 % IHOLD) and probes `driver.test_connection()`. A failure rolls `uart_mode` back to false and replies `ERR UART probe failed` so the host can tell the difference between "not wired" and "wired but misbehaving".
+
+`MS` in UART mode dispatches to `driver.microsteps(n)` and accepts the full 1, 2, 4, 8, 16, 32, 64, 128, 256 range. `MS` in pin mode still accepts 2/4/8/16 and replies `ERR microstep needs UART mode` for the rest.
+
 ## Decisions
 
 - **Arduino Uno is fixed**, not a placeholder. If we outgrow it (more axes, faster steppers, live debug), the next step is an Uno R4 Minima for the bigger SRAM/flash — but only if a concrete need appears.
 - **PlatformIO over Arduino IDE**: real dependency management, unit-testable, scriptable from CI.
 - **ASCII line protocol**, not binary: debuggable with any serial monitor; latency is irrelevant for a slide scanner.
 - **No autonomous behavior**: the firmware never advances or sorts on its own. Every motion is host-commanded. Keeps the system deterministic and the failure surface small.
+- **Stepper driver: TMC2208** (user-supplied). Quiet at low microstep counts; MS1/MS2 driven from Arduino pins so the host can change microstepping at runtime. UART mode is available as an opt-in alternative for finer microstepping, programmable current, and StealthChop/SpreadCycle selection — see the *TMC2208 UART mode* section above.
+- **AccelStepper** (waspinator) over FastAccelStepper. Per-slot moves take well under a second; AccelStepper's `setMaxSpeed` / `setAcceleration` are picked up on the *next* `run()` tick, which is exactly what enables live `RT_SPD` / `RT_ACC` tuning *during* a `STEP`.
+- **Sequence-numbered `STEP`**: long-running `STEP <delta> <id>` replies `OK <id>` only after the move completes. Short commands (`EN`, `MS`, `SPD`, `ACC`, `RT_SPD`, `RT_ACC`, `DIR`, `ZERO`, `POS?`, `PING`, `MOVE`) reply immediately. This is what lets the host adjust acceleration mid-step.
+- **`MOVE` is the jog primitive**: absolute-position target via `stepper.moveTo(target)`. The firmware replies `OK` immediately; motion continues asynchronously, and AccelStepper transparently re-targets without restarting the ramp when the next `MOVE` arrives. If a `STEP` was in flight, its pending id is silently dropped firmware-side; the host's `move_to()` mirrors this by cancelling pending step futures so callers awaiting `step()` don't hang forever.
+- **Fixed-size `char buf[48]`** for protocol parsing — no `String`, no `printf` — to fit the 2 KB SRAM budget. Integer args via `atol`; no float math in the parser.
+- **UART mode is opt-in, never the default.** The pin-mode path stays the boot configuration so a stock SilentStepStick continues to work with no hardware changes. UART activates only on `UART 1`; on disable, microstepping reverts to MS1/MS2.
 
 ## Open questions
 
-- Stepper driver (A4988? TMC2209?). Affects pin map and step rate.
-- Sorter mechanism — fundamentally affects firmware complexity.
-- Whether to use AccelStepper, FastAccelStepper, or a hand-rolled step routine. AccelStepper is friendly but blocking; FastAccelStepper uses Uno timers more efficiently.
+- Sorter mechanism — fundamentally affects firmware complexity once we add it.
+- Hall sensor wiring (when added): magnet position on the disk, polarity of the A3144 output, debouncing strategy.
 
 ```manifest
 # Auto-generated by scripts/update_manifest.py. Do not edit by hand.
-files: {}
+files:
+  platformio.ini: 0f3f9ffd19d8d112ed889970f6c2743b8b334783179d735321324c4f9071d387
+  src/main.cpp: c48a26c7249b163559f935b3d9212aa362a427a8036ba317add273784721e439
 ```

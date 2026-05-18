@@ -11,7 +11,16 @@ Status: early scaffold. No implementation yet. See [`CLAUDE.md`](CLAUDE.md) for 
 pre-commit install
 ```
 
-That's it for now.
+## Run the setup UI
+
+```sh
+uv run python serve.py          # dev: hot reload (edits to src/diascan/ restart within ~1 s)
+# or
+uv run diascan-setup            # one-shot, no reload
+```
+
+Browser opens at http://127.0.0.1:8080. Without an Arduino plugged in the
+UI runs against the in-memory stub transport.
 
 ## Updating agent instructions after a code change
 
