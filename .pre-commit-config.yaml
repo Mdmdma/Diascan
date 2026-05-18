@@ -1,0 +1,20 @@
+# Pre-commit hooks for Diascan.
+#
+# Install once per clone:
+#     uv tool install pre-commit  # or: pipx install pre-commit
+#     pre-commit install
+#
+# The manifest hook enforces that every change to a tracked source file is
+# accompanied by an update to the nearest ancestor CLAUDE.md (so the embedded
+# checksum block matches the new file contents). See the root CLAUDE.md for
+# the full contract.
+
+repos:
+  - repo: local
+    hooks:
+      - id: agent-manifest
+        name: Agent manifest is in sync with code
+        entry: python3 scripts/check_manifest.py
+        language: system
+        pass_filenames: false
+        always_run: true

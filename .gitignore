@@ -1,3 +1,7 @@
+# Sony Camera Remote SDK is not redistributable — vendored locally via symlink.
+# See native/CLAUDE.md for the install convention.
+native/vendor/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

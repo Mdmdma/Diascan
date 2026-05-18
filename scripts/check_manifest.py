@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Pre-commit hook: fail if any AGENT-MANIFEST block is stale.
+
+Recomputes SHA-256 of every tracked file owned by each CLAUDE.md and
+compares it against the hashes embedded in that CLAUDE.md's
+```manifest ... ``` block. Any mismatch (changed file, new file, removed
+file) is a failure.
+
+Exit non-zero on drift; print exactly which CLAUDE.md is out of date and
+what changed. The fix is always:
+
+    python scripts/update_manifest.py
+
+and to also update the prose in the affected CLAUDE.md so it still
+matches the code.
+
+Pure stdlib. No deps.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# Reuse the rendering / ownership logic from update_manifest.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from update_manifest import (  # noqa: E402
+    build_ownership,
+    is_claude_md,
+    render_manifest,
+    repo_root,
+    tracked_files,
+)
+
+MANIFEST_RE = re.compile(
+    r"```manifest\n(?P<body>.*?)\n```",
+    re.DOTALL,
+)
+
+
+def extract_manifest(path: Path) -> str | None:
+    matches = list(MANIFEST_RE.finditer(path.read_text()))
+    if len(matches) > 1:
+        raise SystemExit(
+            f"{path}: found {len(matches)} ```manifest blocks; expected exactly one."
+        )
+    return matches[0].group("body").strip() if matches else None
+
+
+def main() -> int:
+    root = repo_root()
+    files = tracked_files(root)
+    for cm in root.rglob("CLAUDE.md"):
+        if cm not in files:
+            files.append(cm)
+
+    owners, claude_mds = build_ownership(root, files)
+
+    failures: list[str] = []
+    for claude_md in claude_mds:
+        expected_body = render_manifest(owners[claude_md]).strip()
+        actual_body = extract_manifest(claude_md)
+        if actual_body is None:
+            failures.append(
+                f"{claude_md.relative_to(root)}: no `manifest` block found"
+            )
+            continue
+        if actual_body != expected_body:
+            failures.append(
+                f"{claude_md.relative_to(root)}: manifest is stale"
+            )
+
+    if failures:
+        print("AGENT-MANIFEST drift detected:\n", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        print(
+            "\nThe code changed but the owning CLAUDE.md was not updated.\n"
+            "1. Update the prose in the affected CLAUDE.md so it matches the new code.\n"
+            "2. Run:  python scripts/update_manifest.py\n"
+            "3. Stage the updated CLAUDE.md and retry the commit.\n",
+            file=sys.stderr,
+        )
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
