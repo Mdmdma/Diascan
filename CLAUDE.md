@@ -106,6 +106,9 @@ Append-only. Date + one-line rationale. Newest at the bottom.
 - **2026-05-18** — **NiceGUI `emitEvent` is the JS → Python bridge** for the jog wheel. `ui.html` strips `<script>` tags, so the wheel JS is injected via `ui.add_body_html`. Drag math (angle unwrap, throttling) lives client-side; only the resulting target angle crosses the WebSocket. ~25 Hz client throttle plus a coalescing host queue (only the latest target is ever in flight).
 - **2026-05-18** — **Top-level `serve.py` launcher** is the canonical dev entry. NiceGUI's hot reload (uvicorn + watchfiles) captures `sys.argv` and re-execs it in a worker; `python -m diascan.web` would re-exec the absolute path to `__main__.py` and lose package context, breaking relative imports. `serve.py` uses absolute imports of the installed package, so the worker re-runs it cleanly. The console-script entry `diascan-setup` remains for one-shot launches without reload.
 - **2026-05-18** — **Firmware reader contract: every command reply begins with `OK` or `ERR`.** The host's `SerialTransport` reader drops any line that doesn't, so unsolicited firmware output (boot banner now reads `# READY`, future debug lines should also start with `#`) can't poison the next short-command response. Discovered in code review.
+- **2026-05-18** — **Arduino autodetection via USB VID filter + optional PING probe.** The Arduino-tab port dropdown shows only devices whose USB VID is in a known Arduino-or-clone set (`0x2341`, `0x2A03`, `0x1A86` CH340, `0x0403` FTDI, `0x10C4` CP210x, `0x239A` Adafruit, `0x16C0` V-USB). When exactly one such device is plugged in and `serial.port` is empty, the UI auto-selects it silently on page load. The explicit *Auto-detect* button additionally PING-probes (sends `PING`, expects `OK PONG`) to disambiguate the multi-Arduino case. VID-only — no PID filter — because clone-board manufacturers reuse PIDs freely; the PING probe is the authoritative check.
+- **2026-05-18** — **In-UI firmware flashing.** A *Flash firmware* button on the Arduino tab spawns `pio run -t upload` as an async subprocess and streams its stdout into a `ui.log` widget. Pre-flight detects PlatformIO on PATH (or via `uv tool run platformio`); if missing, a small dialog tells the user to install it manually rather than installing silently. The flow closes/reopens the transport around the flash so avrdude can hold `/dev/ttyACM0` exclusively, then PING-verifies that the new firmware answers our protocol. Replaces the previous "flash by hand in a terminal" workflow.
+- **2026-05-19** — **Dual stepper-driver support via compile-time switch.** Added a `driver.type` enum parameter (`tmc2208` / `uln2003`) selecting between two PlatformIO build envs (`uno_tmc2208` and `uno_uln2003`). The TMC2208 build is the existing NEMA-17 path; the new ULN2003 build drives a 28BYJ-48 in half-step mode via `AccelStepper::HALF4WIRE(IN1, IN3, IN2, IN4)` on D8–D11 with no enable pin and no microstepping. The wire protocol is identical across builds; commands meaningless to the active driver reply `ERR not supported (...)`. The UI's *Flash firmware* button reads `driver.type` and passes `-e uno_<type>` to pio; the pin-map markdown and the TMC2208 UART setup card render conditionally on the same value. Compile-time rather than runtime so each firmware fits the 2 KB SRAM budget without carrying both AccelStepper instances.
 
 ## Open questions (resolve before relevant work starts)
 
@@ -125,9 +128,11 @@ files:
   scripts/check_manifest.py: b12d89a92f4b870092e90eef716a369c19441fd3cb6145434a378b9bc042882e
   scripts/update_manifest.py: 00bd8f0d4e39548ae0713640ee2135969433491ff75758cb0ca0f05c5537e0fe
   serve.py: 7925908ad503ba615def66b87d29b73f95454d8bbac20e858a27d266040f56c6
-  tests/test_db.py: 56b241ddec58f3fa3685de5bb1fd8200f1bf83dcfbc7a636e739e378c2dd8406
-  tests/test_renderer.py: 53556ce43253126f073fe97d1d50a349e2bc89bbf743d740b77ce3eea90129d2
-  tests/test_serial_transport.py: a100c1aa487aac0133d428dd74d5669fe03ddd2951733a9be0340e1b6039e03d
+  tests/test_autodetect.py: 78c3f115f441a1d4fa47434cfc9831ed222256498293f9bcf213449f0c70fe37
+  tests/test_db.py: c64b15131e36ad0c1ba7e6213f43f00636566e96609e1a1fb4c9393422f7f632
+  tests/test_renderer.py: ab3c367a76cdad8113c6046af540b34a079dfdde5b9763982cb8a0cf42b068e6
+  tests/test_serial_transport.py: 6b4b261a9c5e64df9b4a870c64aa18e9275d6cb29a1a543842d4f8f86b083e75
   tests/test_stub_transport.py: 12f8ff13e847b0966b1c1310c39d33bab28a9efecc55bca291adb2115c7f5f44
+  tests/test_wheel.py: 75e6ae63c223d91bcb83d3c4831d9e624f3078be5e2a0b8bf9d8298067374ee2
   uv.lock: 4c5c9d7a923b27242db3b67069d316ebfc8fec278a20329a425064ab54b18e70
 ```

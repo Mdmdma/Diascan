@@ -61,6 +61,30 @@ The Arduino tab's **Jog wheel** card is an interactive SVG disk that the user gr
 
 Registration lives inside `build()` behind a one-time `_wheel_handler_registered` flag — module-level `ui.on(...)` is forbidden by NiceGUI when `@ui.page` is in use, but we still only want one handler per process.
 
+## Flash firmware
+
+The Arduino tab's Connection card has a **Flash firmware** button that drives `pio run -t upload` as an async subprocess and streams its stdout into a NiceGUI `ui.log` widget inside a modal. Flow:
+
+1. **Pre-flight**: `_resolve_pio()` looks for `pio`/`platformio` on PATH, falling back to `uv tool run platformio`. If neither is present, a small dialog tells the user to install PlatformIO via `uv tool install platformio` and stops there.
+2. **Confirm**: the user clicks *Start* in the dialog (gives them a moment to back out — the flash will reset the Arduino and lose the slot-0 offset for ~1 s).
+3. **Release the port**: `state.transport` is closed and nulled so avrdude can open `/dev/ttyACM0` exclusively. Handler defensive guards (`_transport_ready()`) keep the rest of the UI from crashing during the window.
+4. **Run**: `asyncio.create_subprocess_exec` spawns pio with stdout+stderr merged onto a pipe; `async for raw in proc.stdout` streams each line into the log widget live. First build downloads ~100 MB of AVR-GCC into `~/.platformio/` (slow); subsequent flashes are <5 s.
+5. **Verify**: on exit code 0, reopen the transport via `reopen_transport()`, then issue a `PING` and check for `OK PONG`. The dialog's status label shows either ✓ flashed and verified, ✗ flash failed (with the exit code visible in the log), or "PING failed" if the firmware was uploaded but doesn't answer the protocol.
+
+The subprocess inherits the server's environment, so the `sg dialout` group membership the launcher uses for `/dev/ttyACM0` access propagates to avrdude transparently — no extra plumbing.
+
+## Driver-type-aware rendering
+
+The Arduino tab has two sections whose content depends on the host-side `driver.type` parameter:
+
+1. **Pin map markdown** — `PIN_MAP_TMC2208` vs `PIN_MAP_ULN2003` are picked at `build()` time from `state.params.get_value("driver.type")`. The dropdown selects between `tmc2208` (the existing NEMA 17 path) and `uln2003` (28BYJ-48 + ULN2003).
+2. **TMC2208 UART setup card** — only rendered when `driver.type == "tmc2208"`. The ULN2003 driver has no UART, so the entire card disappears for that build.
+3. **Flash firmware dialog** — passes `-e uno_<driver_type>` to pio, and shows the env name in the dialog header so the user can confirm they're flashing the right binary for the hardware they have wired up.
+
+UART-specific parameter rows (`driver.uart_mode`, `driver.rms_current_ma`, …) stay rendered by `render_group` regardless of driver — pragmatic choice to avoid a per-row `visible_when` mechanism. Their help text notes that they're ignored under the ULN2003 build (the firmware replies `ERR not supported (ULN2003)` if anything tries to push them).
+
+To pick up a `driver.type` change in the rendered UI, **refresh the page** — the pin map and UART card are decided at build time, not on subsequent parameter changes. The renderer doesn't yet observe `driver.type` to swap them live.
+
 ## MJPEG stub
 
 `mjpeg.py` registers `GET /liveview.mjpg` on NiceGUI's underlying FastAPI app and yields a `multipart/x-mixed-replace` JPEG stream. Frames are drawn with PIL: a four-slot disk rotating against a grid. The FPS is cached in module state and refreshed via `Parameters.subscribe` — dragging the slider updates the cache, but a SQLite read does *not* happen per frame. Client disconnects (browser tab closed, navigation) raise `CancelledError`/`ConnectionResetError` inside the generator and are caught to keep the access log clean.
@@ -78,11 +102,11 @@ Registration lives inside `build()` behind a one-time `_wheel_handler_registered
 files:
   __init__.py: 338d7add5d496615b19b3255d1e7552b5d5d9c6eeb8b4688c34825065882a63d
   __main__.py: bbd8ad9b60324c5265a3f0515742f5daf53917f31f06f34cf6de6c215aa8a78a
-  app.py: b270fff46818ed717ea27d22060e7e03ea230c61a225aa2b5f41724ce4834901
+  app.py: 5e23a013368449d15724efdaf4d228af06cba578d6412516d8f70a66a0b5e50d
   mjpeg.py: 9a72e220cc56ff19358e8eb01fd66d93b74163f9d0d4ee481ecacb67b7d03688
-  renderer.py: d493b63710018814fc67fbd7e8f0f3c80aee11a51dfb47dfa69507750438eb71
-  state.py: 7d5aa80c970f0b7226925c94f9bc7249387379d7483034dc212811f718560a35
+  renderer.py: ef600a3c30f0d833456b41356f557e7dc847396416ae96365f69f341878839b5
+  state.py: 1f77e1607f423de93ac539428c4dac71aad88e8e33fab3c55934b4ff58a21df8
   tabs/__init__.py: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-  tabs/arduino.py: b166241e6679325630d7b2d2a5a210bda880628d354ff8ab319671001aafdafd
+  tabs/arduino.py: 6889936540232713c0aee1234082529b225c1522a35a8f6e9e5515b59964cfde
   tabs/liveview.py: 038b3c2109bba2a1abd00376f166ea779eaac63dafa0526477baf18709319534
 ```

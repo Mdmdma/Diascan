@@ -46,6 +46,10 @@ class Parameter(SQLModel, table=True):
     help: str | None = None
     push_cmd: str | None = None
     order: int = 0
+    # Optional visibility condition: a string of the form "key=value"
+    # (e.g. ``driver.type=tmc2208``). The renderer skips the row when
+    # the named param's current value differs. Empty / None = always show.
+    visible_when: str | None = None
 
 
 DEFAULT_DB_PATH = Path(os.environ.get("DIASCAN_DB", "diascan.db"))
@@ -119,9 +123,10 @@ _SEED: list[dict[str, Any]] = [
     # Mechanics
     {"key": "motor.steps_per_rev", "label": "Motor full steps / rev",
      "type": ParamType.INT, "value_text": "200", "unit": "steps",
-     "min": 1, "max": 400, "step": 1,
+     "min": 1, "max": 8192, "step": 1,
      "group": "Mechanics", "tab": "Arduino", "order": 100,
-     "help": "Native step count of the stepper. NEMA 17 at 1.8° = 200."},
+     "help": ("Step count per output revolution. NEMA 17 at 1.8° → 200. "
+              "28BYJ-48 + ULN2003 (half-step, as the firmware uses) → 4076.")},
     {"key": "drive.reduction_num", "label": "Reduction (driven teeth)",
      "type": ParamType.INT, "value_text": "60", "unit": "teeth",
      "min": 1, "max": 200, "step": 1,
@@ -139,14 +144,29 @@ _SEED: list[dict[str, Any]] = [
      "group": "Mechanics", "tab": "Arduino", "order": 140,
      "help": "Position recorded the last time you pressed 'Mark current as slot 0'."},
 
-    # Driver — pin mode (always available)
+    # Driver — type selector. Compile-time switch: the *Flash firmware*
+    # button picks the matching PlatformIO env from this value.
+    {"key": "driver.type", "label": "Driver type",
+     "type": ParamType.ENUM, "value_text": "tmc2208",
+     "choices_json": json.dumps(["tmc2208", "uln2003"]),
+     "group": "Driver", "tab": "Arduino", "order": 190,
+     "help": (
+         "`tmc2208` → NEMA 17 via STEP/DIR/EN/MS1/MS2 (+ optional UART). "
+         "`uln2003` → 28BYJ-48 via IN1–IN4. Changing this and clicking "
+         "*Flash firmware* uploads the matching build env."
+     )},
+
+    # Driver — pin mode (TMC2208 only; ULN2003 has no microstepping)
     {"key": "driver.microstepping", "label": "Microstepping",
      "type": ParamType.ENUM, "value_text": "16",
      "choices_json": json.dumps(["2", "4", "8", "16", "32", "64", "128", "256"]),
      "unit": "×",
      "group": "Driver", "tab": "Arduino", "order": 200,
      "push_cmd": "MS {v}",
+     "visible_when": "driver.type=tmc2208",
      "help": "1/2…1/16 work in pin mode (MS1/MS2). 1/32 and finer require UART mode."},
+    # `driver.enable` is meaningful on both drivers (TMC2208 toggles the
+    # EN line, ULN2003 just blinks the status LED) — always visible.
     {"key": "driver.enable", "label": "Driver enabled",
      "type": ParamType.BOOL, "value_text": "false",
      "group": "Driver", "tab": "Arduino", "order": 210,
@@ -157,11 +177,12 @@ _SEED: list[dict[str, Any]] = [
      "group": "Driver", "tab": "Arduino", "order": 220,
      "push_cmd": "DIR {v}"},
 
-    # Driver — UART mode (opt-in; requires PDN_UART wired to D4 via 1 kΩ)
+    # Driver — UART mode (TMC2208 only)
     {"key": "driver.uart_mode", "label": "TMC2208 UART mode",
      "type": ParamType.BOOL, "value_text": "false",
      "group": "Driver (UART, optional)", "tab": "Arduino", "order": 300,
      "push_cmd": "UART {v}",
+     "visible_when": "driver.type=tmc2208",
      "help": (
          "Enable software control of microstepping, motor current and "
          "StealthChop/SpreadCycle. Requires the PDN_UART wiring described "
@@ -172,6 +193,7 @@ _SEED: list[dict[str, Any]] = [
      "min": 100, "max": 1800, "step": 50,
      "group": "Driver (UART, optional)", "tab": "Arduino", "order": 310,
      "push_cmd": "CUR {v}",
+     "visible_when": "driver.type=tmc2208",
      "help": (
          "RMS phase current. Sets the driver's internal current limit; "
          "replaces the Vref pot when UART mode is on. NEMA 17 is typically "
@@ -182,29 +204,55 @@ _SEED: list[dict[str, Any]] = [
      "min": 0, "max": 100, "step": 5,
      "group": "Driver (UART, optional)", "tab": "Arduino", "order": 320,
      "push_cmd": "IHOLD {v}",
+     "visible_when": "driver.type=tmc2208",
      "help": "Hold current as a percentage of run current. Lower = less heat at standstill."},
     {"key": "driver.stealthchop", "label": "StealthChop (quiet)",
      "type": ParamType.BOOL, "value_text": "true",
      "group": "Driver (UART, optional)", "tab": "Arduino", "order": 330,
      "push_cmd": "STEALTH {v}",
+     "visible_when": "driver.type=tmc2208",
      "help": "On = StealthChop2 (silent, lower torque at speed). Off = SpreadCycle."},
 
-    # Motion profile (live-tuning during a STEP)
+    # Motion profile (live-tuning during a STEP). Defaults aimed at
+    # the TMC2208/NEMA17 path; the ULN2003 preset drops them to values
+    # the 28BYJ-48 can actually sustain.
     {"key": "motion.max_speed", "label": "Max speed",
-     "type": ParamType.INT, "value_text": "2000", "unit": "µsteps/s",
-     "min": 50, "max": 8000, "step": 50,
+     "type": ParamType.INT, "value_text": "6000", "unit": "steps/s",
+     "min": 50, "max": 10000, "step": 50,
      "group": "Motion", "tab": "Arduino", "order": 300,
-     "push_cmd": "RT_SPD {v}"},
+     "push_cmd": "RT_SPD {v}",
+     "help": (
+         "Cruise speed in firmware steps/s (µsteps under TMC2208, "
+         "half-steps under ULN2003). The 28BYJ-48's coil L/R time "
+         "constant (~0.83 ms) caps its sustainable half-step rate at "
+         "around 2400 PPS; above that the coil can't ramp current "
+         "fast enough between steps and the rotor desyncs. The slider's "
+         "upper bound is reduced to 2300 automatically when the ULN2003 "
+         "driver is selected (a ~4 % safety margin below the observed "
+         "missed-step threshold)."
+     )},
     {"key": "motion.acceleration", "label": "Acceleration",
-     "type": ParamType.INT, "value_text": "4000", "unit": "µsteps/s²",
+     "type": ParamType.INT, "value_text": "12000", "unit": "steps/s²",
      "min": 50, "max": 40000, "step": 50,
      "group": "Motion", "tab": "Arduino", "order": 310,
-     "push_cmd": "RT_ACC {v}"},
+     "push_cmd": "RT_ACC {v}",
+     "help": (
+         "Higher = snappier ramps but more risk of missed steps when "
+         "the motor's torque can't keep up with the angular acceleration. "
+         "Capped at 23000 under ULN2003."
+     )},
     {"key": "motion.step_target", "label": "Step distance",
-     "type": ParamType.INT, "value_text": "3000", "unit": "µsteps",
-     "min": 1, "max": 100000, "step": 1,
+     "type": ParamType.INT, "value_text": "50", "unit": "full steps",
+     "min": 1, "max": 5000, "step": 1,
      "group": "Motion", "tab": "Arduino", "order": 320,
-     "help": "Microsteps moved by one press of 'Step'."},
+     "help": (
+         "Whole motor steps moved by one press of 'Step'. The host "
+         "multiplies by the driver's subdivision factor before sending "
+         "to the firmware: ×N for TMC2208 at 1/N microstepping, ×2 for "
+         "ULN2003 (half-step mode). For the 28BYJ-48 + ULN2003 with a "
+         "1:64 gearbox (2048 full steps per output revolution), 512 ≈ "
+         "90°. For a NEMA 17 (200 steps/rev), 50 ≈ 90°."
+     )},
 
     # Liveview
     {"key": "liveview.fps", "label": "Liveview FPS",
@@ -232,13 +280,62 @@ class Parameters:
         return self._engine
 
     def init(self) -> None:
+        """Create tables (if needed), add columns, insert/reconcile seed rows.
+
+        Idempotent and additive on four levels:
+        1. ``create_all`` creates the table if the file is new.
+        2. ``_ensure_schema`` adds new columns introduced by code updates
+           (SQLAlchemy ``create_all`` won't ALTER an existing table).
+        3. Missing seed rows are inserted.
+        4. Existing rows have their **static metadata** (label, help,
+           push_cmd, choices_json, visible_when, min/max/step/unit,
+           group/tab/order, type) refreshed from ``_SEED``. The user's
+           tuned ``value_text`` is left untouched. This means a code
+           update that adds (say) a ``visible_when`` predicate to an
+           already-seeded row picks up the new value on next launch
+           instead of silently keeping the stale metadata.
+        """
         SQLModel.metadata.create_all(self._engine)
+        self._ensure_schema()
         with Session(self._engine) as s:
-            any_row = s.exec(select(Parameter)).first()
-            if any_row is None:
-                for row in _SEED:
+            existing = {p.key: p for p in s.exec(select(Parameter)).all()}
+            for row in _SEED:
+                key = row["key"]
+                if key not in existing:
                     s.add(Parameter(**row))
-                s.commit()
+                    continue
+                # Reconcile static metadata; preserve the user's value.
+                p = existing[key]
+                for col, val in row.items():
+                    if col in ("key", "value_text"):
+                        continue
+                    if getattr(p, col, None) != val:
+                        setattr(p, col, val)
+                s.add(p)
+            s.commit()
+
+    def _ensure_schema(self) -> None:
+        """Add any columns that newer code declares but the on-disk schema lacks.
+
+        SQLite tolerates ALTER TABLE ADD COLUMN cheaply. All new columns
+        in this codebase have been added nullable, so no default values
+        need backfilling. If a future change adds a NOT NULL column, this
+        helper would need extending — keep it simple for now.
+        """
+        from sqlalchemy import inspect, text
+
+        insp = inspect(self._engine)
+        if "parameter" not in insp.get_table_names():
+            return
+        have = {c["name"] for c in insp.get_columns("parameter")}
+        want = {c.name: c for c in Parameter.__table__.columns}
+        for name in want.keys() - have:
+            col = want[name]
+            col_type = col.type.compile(self._engine.dialect)
+            with self._engine.begin() as conn:
+                conn.execute(
+                    text(f"ALTER TABLE parameter ADD COLUMN {name} {col_type}")
+                )
 
     def get(self, key: str) -> Parameter:
         with Session(self._engine) as s:
@@ -313,7 +410,14 @@ class Parameters:
 
 
 def microsteps_per_revolution(params: Parameters) -> int:
-    """Derived: how many microsteps the disk turns in one full revolution.
+    """Derived: firmware-level steps per disk revolution.
+
+    The "ms" factor depends on the active driver — TMC2208 uses the
+    configured microstepping count, ULN2003 always uses 2 (firmware
+    drives the 28BYJ-48 in half-step mode and ignores
+    ``driver.microstepping`` entirely). Without this driver-aware
+    branch the wheel's angle-to-firmware-step math would be wrong by
+    a factor of ``microstepping / 2`` under ULN2003.
 
     Pure integer floor division so an unrepresentable geometry (e.g.
     odd numerator with even denominator) does not silently FP-round.
@@ -321,8 +425,68 @@ def microsteps_per_revolution(params: Parameters) -> int:
     spr = int(params.get_value("motor.steps_per_rev"))
     num = int(params.get_value("drive.reduction_num"))
     den = int(params.get_value("drive.reduction_denom"))
-    ms = int(params.get_value("driver.microstepping"))
+    if params.get_value("driver.type") == "uln2003":
+        ms = 2
+    else:
+        ms = int(params.get_value("driver.microstepping"))
     return (spr * num * ms) // den
+
+
+# Per-driver "preset" parameter values applied by the *Apply defaults*
+# button. Each preset assumes the canonical hardware for that driver
+# (NEMA 17 + belt for TMC2208, 28BYJ-48 with no external reduction for
+# ULN2003) and configures the geometry so one Step-button press rotates
+# the 4-slot disk by exactly 90°.
+DRIVER_PRESETS: dict[str, dict[str, Any]] = {
+    "tmc2208": {
+        "motor.steps_per_rev": 200,     # NEMA 17 at 1.8°/step
+        "drive.reduction_num": 60,      # 60:16 belt as on the rig
+        "drive.reduction_denom": 16,
+        "disk.slots": 4,
+        # one slot = 200 * 60/16 / 4 = 187.5 full steps → 188 ≈ 90.24°
+        "motion.step_target": 188,
+        "driver.microstepping": "16",
+        # NEMA 17 in StealthChop comfortably runs at several kHz step
+        # rate; these are conservative-but-snappy on a Uno.
+        "motion.max_speed": 6000,
+        "motion.acceleration": 12000,
+    },
+    "uln2003": {
+        "motor.steps_per_rev": 2048,    # 28BYJ-48 full-step count (clean ÷4)
+        "drive.reduction_num": 1,       # direct couple — gearbox is internal
+        "drive.reduction_denom": 1,
+        "disk.slots": 4,
+        # one slot = 2048 / 4 = 512 full steps → exactly 90°
+        "motion.step_target": 512,
+        # 28BYJ-48 datasheet caps half-step at ~600 PPS continuous, but
+        # the gearbox-no-load case tolerates 700+ for short bursts.
+        # Acceleration well above the datasheet PPS gives sub-second
+        # 90° moves with crisp ramps.
+        "motion.max_speed": 700,
+        "motion.acceleration": 3000,
+    },
+}
+
+
+def apply_driver_preset(params: Parameters, driver_type: str) -> int:
+    """Write the canonical preset values for ``driver_type`` to the DB.
+
+    Returns the count of rows actually changed. Skips keys whose value
+    already matches the preset, so the subscriber notification storm is
+    proportional to what truly changed.
+    """
+    preset = DRIVER_PRESETS.get(driver_type, {})
+    changes = 0
+    for key, value in preset.items():
+        try:
+            current = params.get_value(key)
+        except KeyError:
+            continue
+        if str(current) == str(value):
+            continue
+        params.set(key, value)
+        changes += 1
+    return changes
 
 
 def microsteps_per_slot(params: Parameters) -> int:

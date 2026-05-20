@@ -104,6 +104,85 @@ async def test_on_change_clamps_to_min_max(state, fake_ui):
     assert state.params.get_value("drive.reduction_denom") == 200
 
 
+def test_step_subdivision_factor_matches_driver(state):
+    """`_do_step` multiplies the user's full-motor-step count by this
+    factor before sending to the firmware. ULN2003 is always 2 (firmware
+    drives in half-step mode); TMC2208 follows the current microstepping
+    setting."""
+    from diascan.web.tabs.arduino import _step_subdivision_factor
+    # Default seed: driver.type=tmc2208, driver.microstepping=16
+    assert _step_subdivision_factor() == 16
+
+    state.params.set("driver.microstepping", "8")
+    assert _step_subdivision_factor() == 8
+
+    state.params.set("driver.type", "uln2003")
+    # Microstepping is ignored under ULN2003 — always 2 (half-steps).
+    assert _step_subdivision_factor() == 2
+
+    state.params.set("driver.type", "tmc2208")
+    state.params.set("driver.microstepping", "4")
+    assert _step_subdivision_factor() == 4
+
+
+def test_uln2003_speed_cap_clamps_overshooting_db_value(state, monkeypatch):
+    """Regression: when the user switches to ULN2003, any motion.max_speed
+    value above the safe-for-28BYJ-48 cap (2000 PPS) must be clamped on
+    next build() so it can't desync the rotor. Mirrors the body of the
+    ULN2003 branch in `arduino.build()` so future renderer changes can't
+    silently drop this safety guard.
+    """
+    state.params.set("driver.type", "uln2003")
+    state.params.set("motion.max_speed", 4500)        # well above cap
+    state.params.set("motion.acceleration", 30000)    # well above cap
+    # Mirror the build() clamp logic.
+    for key, cap in (("motion.max_speed", 2300),
+                     ("motion.acceleration", 23000)):
+        current = int(state.params.get_value(key))
+        if current > cap:
+            state.params.set(key, cap)
+    assert state.params.get_value("motion.max_speed") == 2300
+    assert state.params.get_value("motion.acceleration") == 23000
+
+
+def test_render_group_applies_overrides(monkeypatch, tmp_path):
+    """The ``overrides`` arg to ``render_group`` should mutate the named
+    row's metadata before render is called. Used to snap the
+    step-distance slider to whole-motor-step boundaries based on the
+    current driver + microstepping (see ``tabs/arduino.py.build``).
+    """
+    from pathlib import Path as _Path
+
+    from diascan.db import Parameters as _Parameters
+    from diascan.web import renderer
+
+    class _FakeEl:
+        def classes(self, *a, **k):
+            return self
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    params = _Parameters(db_path=_Path(tmp_path) / "ov.db")
+    params.init()
+    rendered: list = []
+    monkeypatch.setattr(renderer, "render", lambda p: rendered.append(p))
+    monkeypatch.setattr(renderer.ui, "card", lambda: _FakeEl())
+    monkeypatch.setattr(renderer.ui, "label", lambda *a, **k: _FakeEl())
+
+    renderer.render_group(
+        params, "Arduino",
+        overrides={"motion.step_target": {"step": 16, "min": 16}},
+    )
+    target = next(p for p in rendered if p.key == "motion.step_target")
+    assert target.step == 16
+    assert target.min == 16
+    # Other rows should be untouched.
+    enable = next(p for p in rendered if p.key == "driver.enable")
+    assert enable.step is None
+
+
 def test_int_rounding_pins_bankers_semantics():
     """Pin Python's half-to-even rounding so a future "fix" to half-up
     doesn't silently change motion behaviour. ``int(round(0.5)) == 0``

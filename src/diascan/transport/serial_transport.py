@@ -38,7 +38,11 @@ _CLOSED_SENTINEL = object()
 class SerialTransport:
     is_stub: Final[bool] = False
 
-    def __init__(self, port: str, baud: int = 115200, *, timeout: float = 1.0) -> None:
+    def __init__(
+        self, port: str, baud: int = 115200, *,
+        timeout: float = 1.0,
+        cmd_timeout: float = 3.0,
+    ) -> None:
         self._ser = serial.Serial(port, baudrate=baud, timeout=timeout)
         self._lock = asyncio.Lock()
         self._reader_startup = asyncio.Lock()
@@ -48,6 +52,11 @@ class SerialTransport:
         self._seq = count(1)
         self._reader_task: asyncio.Task[None] | None = None
         self._closed = False
+        # Per-short-command response timeout. If the firmware doesn't
+        # answer (e.g. the chip is still in the bootloader window after a
+        # DTR-triggered reset), send() raises ConnectionResetError
+        # instead of hanging forever on the queue.
+        self._cmd_timeout = cmd_timeout
 
     async def _ensure_reader(self) -> None:
         # Race-guarded: two concurrent send()s mustn't each create a reader.
@@ -123,15 +132,30 @@ class SerialTransport:
         """Send a short command; await one ``OK …`` line.
 
         Wakes up with :class:`ConnectionResetError` if the transport closes
-        while waiting on the reply queue.
+        while waiting on the reply queue, or if no reply arrives within
+        :attr:`_cmd_timeout` seconds (typically a bootloader-window
+        collision after the Arduino just reset). Raises :class:`IOError`
+        on ``ERR …`` replies — earlier the raw line would flow back to
+        the caller, where e.g. ``position()`` would crash trying to
+        ``int()``-parse "ERR STEP already in flight" as the position
+        integer. Now the firmware error surfaces cleanly.
         """
         await self._ensure_reader()
         async with self._lock:
             log.debug(">> %s", cmd)
             await self._write(cmd)
-            line = await self._line_queue.get()
+            try:
+                line = await asyncio.wait_for(
+                    self._line_queue.get(), timeout=self._cmd_timeout
+                )
+            except TimeoutError as exc:
+                raise ConnectionResetError(
+                    f"no reply within {self._cmd_timeout}s"
+                ) from exc
         if line is _CLOSED_SENTINEL:
             raise ConnectionResetError("transport closed")
+        if line.startswith("ERR"):
+            raise OSError(f"firmware error: {line}")
         log.debug("<< %s", line)
         return line
 

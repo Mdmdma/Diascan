@@ -37,6 +37,34 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+
+
+class _SuppressDeletedSlot(logging.Filter):
+    """Drop NiceGUI's noisy 'parent slot has been deleted' tracebacks.
+
+    They come from ``ui.timer`` instances whose parent slot was torn
+    down (page reload, browser reconnect, hot-reload). The error fires
+    inside NiceGUI's own ``_get_context()`` *before* the user callback
+    can catch it, so the only place to silence the spam is the logger
+    itself. The behaviour is benign — the new page's timers work, only
+    the old/stale ones complain — but at 1–2 Hz the tracebacks drown
+    real warnings.
+    """
+
+    _NEEDLE = "parent slot of the element has been deleted"
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self._NEEDLE in record.getMessage():
+            return False
+        if record.exc_info:
+            exc = record.exc_info[1]
+            if isinstance(exc, RuntimeError) and self._NEEDLE in str(exc):
+                return False
+        return True
+
+
+logging.getLogger("nicegui").addFilter(_SuppressDeletedSlot())
+
 _state_mod.init()
 
 

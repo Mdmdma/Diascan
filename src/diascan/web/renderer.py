@@ -74,10 +74,21 @@ def _fire(p: Parameter, value: Any) -> None:
 # ----------------------------------------------------------- widget factories
 
 def _slider_or_number(p: Parameter) -> None:
+    """Render an INT/FLOAT parameter as a slider + number-input pair.
+
+    When min/max are set the user gets both: drag the slider for quick
+    coarse adjustment, type into the number input for precision. The
+    two are bound two-way so they always show the same value. When
+    min/max are not set, there's nothing to draw a slider against —
+    fall back to a number input on its own.
+    """
     value = coerce(p, p.value_text)
     if p.min is not None and p.max is not None:
         step = p.step if p.step is not None else (1 if p.type is ParamType.INT else 0.01)
         with ui.row().classes("w-full items-center gap-4"):
+            ui.label(
+                f"{p.label}{f' [{p.unit}]' if p.unit else ''}"
+            ).classes("min-w-[12rem] text-sm")
             sl = (
                 ui.slider(min=p.min, max=p.max, step=step, value=value)
                 .props("label-always")
@@ -88,13 +99,18 @@ def _slider_or_number(p: Parameter) -> None:
                     throttle=0.1,
                 )
             )
-            ui.label(
-                f"{p.label}{f' [{p.unit}]' if p.unit else ''}"
-            ).classes("min-w-[12rem] text-sm")
-            ui.label().bind_text_from(
-                sl, "value",
-                lambda v, p=p: f"{v} {p.unit or ''}".rstrip()
-            ).classes("min-w-[6rem] font-mono text-right")
+            num = (
+                ui.number(
+                    value=value, min=p.min, max=p.max, step=step,
+                    on_change=lambda e, p=p: _fire(p, e.value),
+                )
+                .classes("w-28")
+            )
+            # Two-way bind: slider drags update the number input, typed
+            # numbers move the slider. NiceGUI's bind_value mutates the
+            # underlying model without re-firing on_change, so the
+            # _fire() callbacks above only run from genuine user input.
+            sl.bind_value(num)
     else:
         ui.number(
             label=p.label,
@@ -143,12 +159,62 @@ def render(p: Parameter) -> None:
     RENDERERS[p.type](p)
 
 
-def render_group(params: Parameters, tab: str) -> None:
-    """Iterate parameters for a tab and render them, grouped."""
+def _visible(p: Parameter, params: Parameters) -> bool:
+    """Honour a row's ``visible_when="<key>=<value>"`` predicate.
+
+    Lets the seed table mark TMC2208-only rows so they disappear when the
+    user selects ULN2003. Predicate is intentionally tiny — one equality
+    check; if the targeted key doesn't exist, the row stays visible (fail
+    open is the safer default).
+    """
+    cond = (p.visible_when or "").strip()
+    if not cond or "=" not in cond:
+        return True
+    key, _, expected = cond.partition("=")
+    try:
+        current = params.get_value(key.strip())
+    except KeyError:
+        return True
+    return str(current) == expected.strip()
+
+
+def render_group(
+    params: Parameters,
+    tab: str,
+    *,
+    exclude_keys: set[str] | None = None,
+    overrides: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Iterate parameters for a tab and render them, grouped.
+
+    Rows whose ``visible_when`` predicate doesn't match are skipped;
+    groups left empty after the filter aren't rendered at all (so the
+    "Driver (UART, optional)" card disappears when ULN2003 hides every
+    row inside it). ``exclude_keys`` lets the caller suppress specific
+    rows that are rendered manually elsewhere on the page.
+
+    ``overrides`` patches per-row metadata at render time without
+    touching the DB — e.g. ``{"motion.step_target": {"step": 16}}``
+    snaps the step-distance slider to multiples of 16. Rows come back
+    from ``iter_for_tab`` already detached from their session, so
+    mutating them here is safe; the next render reads fresh values
+    from the DB.
+    """
+    exclude = exclude_keys or set()
+    overrides = overrides or {}
     grouped: dict[str, list[Parameter]] = {}
     for p in params.iter_for_tab(tab):
+        if p.key in exclude:
+            continue
+        if not _visible(p, params):
+            continue
+        if p.key in overrides:
+            for col, val in overrides[p.key].items():
+                setattr(p, col, val)
         grouped.setdefault(p.group, []).append(p)
     for group_name, rows in grouped.items():
+        if not rows:
+            continue
         with ui.card().classes("w-full"):
             ui.label(group_name).classes("text-lg font-medium")
             for p in rows:

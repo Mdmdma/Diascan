@@ -140,6 +140,32 @@ async def test_unsolicited_ok_id_without_pending_is_ignored(transport):
 
 
 @pytest.mark.asyncio
+async def test_send_raises_oserror_on_err_reply(transport):
+    """Regression: previously an ERR line in the queue (e.g. left over
+    from a STEP collision firing 'ERR STEP already in flight') was
+    returned verbatim to the caller; ``position()`` then tried
+    ``int("STEP")`` and the first click's success toast turned into a
+    cryptic ValueError. Now ERR surfaces as a clean OSError."""
+    transport._ser.feed("ERR STEP already in flight")
+    with pytest.raises(OSError, match="firmware error"):
+        await transport.position()
+
+
+@pytest.mark.asyncio
+async def test_send_times_out_when_firmware_silent(patch_serial):
+    """Regression: previously `send()` blocked forever on `_line_queue.get()`
+    if no reply arrived (typical after a fresh open lands inside the
+    Arduino's bootloader window). Now it raises ConnectionResetError
+    quickly so the UI degrades to a clear error instead of a UI freeze."""
+    from diascan.transport.serial_transport import SerialTransport
+    t = SerialTransport(port="/dev/fake", baud=115200, cmd_timeout=0.2)
+    # Don't feed anything — simulate a silent chip.
+    with pytest.raises(ConnectionResetError, match="no reply"):
+        await t.ping()
+    await t.close()
+
+
+@pytest.mark.asyncio
 async def test_move_to_cancels_pending_step(transport):
     """MOVE makes the firmware abandon any in-flight STEP; the host
     must cancel pending step futures so callers don't hang."""
